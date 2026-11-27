@@ -1,0 +1,6 @@
+Build the smallest lossless PNG writer you can: a single Node program that
+reads eight 1280x720 RGBA screenshots and rewrites each one in as few bytes
+as possible without changing a single pixel. Reduce each image to its best
+form (palette, grey, or raw channels), pick the best filter row by row, then
+beat zlib with your own optimal-parse DEFLATE compressor — and prove it with
+byte-exact scores on the practice set before you call it done.
