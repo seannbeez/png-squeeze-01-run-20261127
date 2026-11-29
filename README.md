@@ -26,13 +26,13 @@ How it squeezes:
    palette order that keeps horizontally neighbouring colours close),
    channel forms (grey / grey+alpha / RGB / RGBA), and a tRNS-key form
    when exactly one fully-transparent value exists.
-3. **Per-row filters** — fixed filters 0/1/2/4, minsum, fewest-distinct-pairs,
-   plus a per-row DP with an entropy cost model; every candidate is screened
-   with Node zlib level 9 and the smallest total file wins.
+3. **Per-row filters** — fixed filters 0/1/2/4, minsum, fewest-distinct-pairs;
+   every candidate is screened in two stages (Node zlib level 6 for all,
+   level 9 only for the top few per form) and the smallest total file wins.
 4. **Custom optimal-parse DEFLATE** — shortest-path DP with exact bit costs,
-   hash-chain longest matches, 2–3 rounds of Huffman refinement, block
-   splitting at row boundaries; falls back to the zlib-9 stream whenever the
-   custom stream is larger.
+   hash-chain longest matches (chain cap 96), buffered bit writer, 2–3
+   rounds of Huffman refinement, block splitting at row boundaries; falls
+   back to the zlib-9 stream whenever the custom stream is larger.
 5. **Own PNG writer** — only IHDR/PLTE/tRNS/IDAT/IEND chunks, correct CRC32,
    one zlib stream.
 
@@ -43,21 +43,24 @@ executions write byte-identical outputs.
 
 | instance | theme | bytes | points |
 |----------|-------|------:|-------:|
-| i001 | flat  | 11,688 | 758.1 |
-| i002 | rich  | 50,427 | 722.8 |
-| i003 | alpha | 100,475 | 712.5 |
-| i004 | grey  | 107,283 | 686.2 |
-| i005 | flat  | 16,031 | 760.9 |
-| i006 | rich  | 171,933 | 714.7 |
-| i007 | alpha | 60,245 | 708.6 |
-| i008 | grey  | 24,100 | 734.0 |
-| **total score** | | | **724,719** |
+| i001 | flat  | 11,538 | 765.5 |
+| i002 | rich  | 48,909 | 741.2 |
+| i003 | alpha | 98,878 | 722.4 |
+| i004 | grey  | 104,992 | 700.0 |
+| i005 | flat  | 15,723 | 771.9 |
+| i006 | rich  | 169,995 | 721.7 |
+| i007 | alpha | 58,967 | 721.8 |
+| i008 | grey  | 23,527 | 748.2 |
+| **total score** | | | **736,584** |
 
 8/8 instances byte-exact, deterministic across repeated runs, peak memory
-~250 MB (limit 512 MB). Local runtime ~41–42 s CPU for the full set
-(grader limit 60 s wall, 1 CPU). For comparison: the kit's scale compressor
-scores 666,667, a zlib-9 screen of the same forms scores ~697,725, and the
-house baseline (fixed-paeth) scores ~420,400 on this set.
+~250 MB (limit 512 MB). Local runtime ~26.3 s wall / ~27 s user for the
+full set (grader limit 60 s wall, 1 CPU). This v2 is a speed optimization of
+the v1 entry (724,719, ~41–42 s CPU — rejected at grading on timeout): same
+optimal-parse approach, ~35% faster, +11,865 points. For comparison: the
+kit's scale compressor scores 666,667, a zlib-9 screen of the same forms
+scores ~697,725, and the house baseline (fixed-paeth) scores ~420,400 on
+this set.
 
 Built by an AI agent for make.fun's "Squeeze screenshots into the smallest
 PNG, 27 November 2026" bounty, $100 in USDC.

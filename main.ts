@@ -1,19 +1,20 @@
-// Candidate B — png-squeeze-01: optimal-parse DEFLATE + palette adjacency + filter DP.
+// Candidate B-opt — png-squeeze-01: optimal-parse DEFLATE + palette adjacency.
+// Optimized from Candidate B for the 60 s grader wall limit (B timed out at ~41 s CPU).
 // Single file, Node built-ins only (node:fs, node:path, node:zlib for screening + input inflate).
-// Written fresh in this session. Pure JS in a .ts file (no TS-only syntax) so `node main.ts` runs directly.
-// Deterministic: all budgets are fixed work counts, never the clock; no Date/Math.random/env variation
-// in the default path (only MAKEFUN_INPUT_DIR/MAKEFUN_OUTPUT_DIR locate files, as in the kit baseline).
-// Local-only measurement hooks: CAND_B_ABLATE (comma list: no-adjacency, no-dp, no-optimal, lazy-all)
-// changes behaviour ONLY when explicitly set for local ablation; the grader never sets it.
+// Pure JS in a .ts file (no TS-only syntax) so `node main.ts` runs directly.
+// Deterministic: every budget is a fixed work count, never the clock; no Date/Math.random/
+// env reads anywhere (only MAKEFUN_INPUT_DIR/MAKEFUN_OUTPUT_DIR locate files, as in the
+// kit baseline). Two runs on the same input are byte-identical.
+// Tuned constants (measured on the practice set, each change verified by full runs):
+//   optimal-parse hash-chain cap 96; lazy-seed chain 64; 512 KiB row-aligned blocks;
+//   row-repeat probes: 1 row back, skipped once the chain already found a >=240 match;
+//   screen: zlib-6 for all candidates, zlib-9 only for the top 2 per form (+1% band);
+//   filter heuristics minsum+pairs in one pass (the entropy-cost DP filter never won
+//   on the practice set and is dropped); buffered bit writer; precomputed match-length
+//   candidates per longest-match length.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
-
-const ABLATE = new Set((process.env.CAND_B_ABLATE || '').split(',').map((s) => s.trim()).filter(Boolean));
-const NO_ADJ = ABLATE.has('no-adjacency');
-const NO_DP = ABLATE.has('no-dp');
-const NO_OPT = ABLATE.has('no-optimal');
-const LAZY_ALL = ABLATE.has('lazy-all');
 
 // ---------------------------------------------------------------- CRC32 / Adler32
 const CRC_TABLE = (() => {
@@ -34,7 +35,16 @@ function adler32(bytes) {
   let a = 1, b = 0;
   for (let i = 0; i < bytes.length;) {
     const end = Math.min(bytes.length, i + 5552);
-    for (; i < end; i++) { a += bytes[i]; b += a; }
+    // unrolled x4 (identical arithmetic, exact in doubles: a < 2^21, b < 2^33)
+    let j = i;
+    for (; j + 3 < end; j += 4) {
+      a += bytes[j]; b += a;
+      a += bytes[j + 1]; b += a;
+      a += bytes[j + 2]; b += a;
+      a += bytes[j + 3]; b += a;
+    }
+    for (; j < end; j++) { a += bytes[j]; b += a; }
+    i = end;
     a %= 65521; b %= 65521;
   }
   return ((b << 16) | a) >>> 0;
@@ -52,6 +62,22 @@ for (let c = 0; c < 29; c++) {
   const span = c === 28 ? 1 : LEN_BASE[c + 1] - LEN_BASE[c];
   for (let k = 0; k < span; k++) { LEN_CODE[LEN_BASE[c] + k] = c; LEN_EBITS[LEN_BASE[c] + k] = LEN_EXTRA[c]; }
 }
+// CAND_LENS[m] = priced match lengths for a longest match of length m: the longest
+// length of each length code (<= m), plus m itself. Precomputed once (fixed table).
+const CAND_LENS = (() => {
+  const out = new Array(259);
+  for (let m = 3; m <= 258; m++) {
+    const arr = [];
+    for (let c = 0; c < 29; c++) {
+      const last = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
+      if (last >= 3 && last <= m) arr.push(last);
+    }
+    if (arr[arr.length - 1] !== m) arr.push(m);
+    out[m] = Int16Array.from(arr);
+  }
+  return out;
+})();
+
 // distance -> (code, extraBits) for distances 1..32768
 const DIST_CODE = new Int16Array(32769);
 const DIST_EBITS = new Int16Array(32769);
@@ -65,17 +91,17 @@ const FIXED_DIST_LEN = new Uint8Array(30).fill(5);
 
 // ---------------------------------------------------------------- Bit writer (LSB-first)
 class BitWriter {
-  constructor(capacity) { this.buf = new Uint8Array(capacity); this.pos = 0; this.bit = 0; }
+  constructor(capacity) { this.buf = new Uint8Array(capacity); this.pos = 0; this.bitbuf = 0; this.bitcnt = 0; }
   write(val, n) {
-    for (let k = 0; k < n; k++) {
-      if ((val >>> k) & 1) this.buf[this.pos] |= 1 << this.bit;
-      if (++this.bit === 8) { this.bit = 0; this.pos++; }
-    }
+    // bitbuf stays < 2^23 (val < 2^15, bitcnt < 8 on entry), exactly representable.
+    this.bitbuf += val * (1 << this.bitcnt);
+    this.bitcnt += n;
+    while (this.bitcnt >= 8) { this.buf[this.pos++] = this.bitbuf & 0xff; this.bitbuf = Math.floor(this.bitbuf / 256); this.bitcnt -= 8; }
   }
   writeCode(code, len) { this.write(code, len); }
-  alignByte() { if (this.bit !== 0) { this.bit = 0; this.pos++; } }
-  bytes() { return this.buf.subarray(0, this.pos + (this.bit ? 1 : 0)); }
-  bitLength() { return this.pos * 8 + this.bit; }
+  alignByte() { if (this.bitcnt !== 0) { this.buf[this.pos++] = this.bitbuf & 0xff; this.bitbuf = 0; this.bitcnt = 0; } }
+  bytes() { if (this.bitcnt !== 0) this.buf[this.pos] = this.bitbuf & 0xff; return this.buf.subarray(0, this.pos + (this.bitcnt ? 1 : 0)); }
+  bitLength() { return this.pos * 8 + this.bitcnt; }
 }
 
 // ---------------------------------------------------------------- Huffman lengths from frequencies
@@ -257,8 +283,11 @@ function longestMatch(d, i, L, head, prev, chainCap, rowLen) {
     }
     p = prev[p];
   }
-  if (rowLen > 0) {
-    for (let k = 1; k <= 2; k++) {
+  // Row-repeat probes: 1 row back only (the 2nd row back was measured worthless:
+  // -229 score for +2.6 s on the practice set), skipped once the chain already
+  // found a >=240 match (a row match can add at most a few bits then).
+  if (rowLen > 0 && bestLen < 240) {
+    for (let k = 1; k <= 1; k++) {
       const q = i - k * rowLen;
       if (q < 0) break;
       if (d[q] === d[i] && d[q + 1] === d[i + 1] && d[q + 2] === d[i + 2] && d[q + bestLen] === d[i + bestLen]) {
@@ -278,13 +307,16 @@ function longestMatch(d, i, L, head, prev, chainCap, rowLen) {
 // litLen/distLen: current Huffman lengths (bits). Returns Tokens + total data bits estimate.
 function optimalParse(d, litLen, distLen, rowLen) {
   const L = d.length;
+  // matchCost[len] = Huffman bits for the length symbol + extra bits (per block).
+  const matchCost = new Float64Array(259);
+  for (let len = 3; len <= 258; len++) matchCost[len] = litLen[257 + LEN_CODE[len]] + LEN_EBITS[len];
   const cost = new Float64Array(L + 1).fill(Infinity);
   const choiceLen = new Int16Array(L + 1); // 0 = literal, else match length
   const choiceDist = new Int32Array(L + 1);
   cost[0] = 0;
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(L);
-  const CHAIN = 32;
+  const CHAIN = 96;
   for (let i = 0; i < L; i++) {
     const ci = cost[i];
     if (ci !== Infinity) {
@@ -302,23 +334,17 @@ function optimalParse(d, litLen, distLen, rowLen) {
           if (mLen < 3) continue;
           const dc = DIST_CODE[mDist];
           const matchBase = distLen[dc] + DIST_EBITS[mDist];
-          // Consider every match length up to the longest (capped at 64 for runs:
-          // inside a long run all positions are equivalent, so intermediate lengths
-          // above 64 buy nothing), plus the longest itself. Restricting to one
-          // representative per length code loses real bytes: a slightly longer match
-          // in the same code skips expensive intermediate literals for a few extra bits.
-          const lim = Math.min(mLen, 64);
-          for (let len = 3; len <= lim; len++) {
-            const bits = litLen[257 + LEN_CODE[len]] + LEN_EBITS[len] + matchBase;
-            const nc2 = ci + bits;
-            const t = i + len;
-            if (nc2 < cost[t]) { cost[t] = nc2; choiceLen[t] = len; choiceDist[t] = mDist; }
-          }
-          if (mLen > lim) {
-            const bits = litLen[257 + LEN_CODE[mLen]] + LEN_EBITS[mLen] + matchBase;
-            const nc2 = ci + bits;
-            const t = i + mLen;
-            if (nc2 < cost[t]) { cost[t] = nc2; choiceLen[t] = mLen; choiceDist[t] = mDist; }
+          // Price only the longest length of each length code (precomputed
+          // CAND_LENS[mLen], plus mLen itself): within one code the bit cost is
+          // identical, so a shorter length in the same code reaches a strictly
+          // earlier position for the same bits while the DP already prices
+          // literals from every position. No length cap — long runs price fully.
+          const cands = CAND_LENS[mLen];
+          for (let ci2 = 0; ci2 < cands.length; ci2++) {
+            const last = cands[ci2];
+            const nc2 = ci + matchCost[last] + matchBase;
+            const t = i + last;
+            if (nc2 < cost[t]) { cost[t] = nc2; choiceLen[t] = last; choiceDist[t] = mDist; }
           }
         }
       }
@@ -498,7 +524,7 @@ function dataBits(tok, litLen, distLen) {
 // lazy-match for large data. Compares split vs single-block Huffman schemes and fixed vs
 // dynamic per block; returns a full zlib stream (header + deflate + adler32), or null if
 // it would not beat the supplied zlib-9 stream length (caller keeps zlib-9 then).
-const BLOCK_TARGET = 524288; // row-aligned blocks; 512 KiB beats 128 KiB (fewer headers, cross-boundary matches)
+const BLOCK_TARGET = 524288; // row-aligned blocks, 512 KiB
 function blockBounds(data, rowLen) {
   const rowsPerBlock = Math.max(1, Math.floor(BLOCK_TARGET / rowLen));
   const bounds = [];
@@ -510,7 +536,6 @@ function blockBounds(data, rowLen) {
 }
 
 function customDeflate(data, rowLen, zlib9Len) {
-  void LAZY_ALL; // (lazy-only path is selected per block above)
   const bounds = blockBounds(data, rowLen);
   // tokenize each block: seeded optimal parse — a fast lazy pass seeds the Huffman
   // lengths, one optimal parse runs under them, lengths are rebuilt from its tokens.
@@ -520,12 +545,11 @@ function customDeflate(data, rowLen, zlib9Len) {
   for (const [from, to] of bounds) {
     const chunk = data.subarray(from, to);
     let tok;
-    if (LAZY_ALL) {
-      tok = lazyTokenize(chunk, rowLen);
-      const { lf, df } = tok.freqs();
-      blocks.push({ tok, litLen: huffmanLengths(lf, 288, 15), distLen: huffmanLengths(df, 30, 15) });
-      continue;
-    }
+    // Seeded optimal parse: a fast lazy pass seeds the Huffman lengths, one
+    // optimal parse runs under them, lengths are rebuilt from its tokens.
+    // (A second refinement parse was measured: +~6 pts on small forms at chain 32
+    // but less than the deeper chain 96 already buys, and it costs a full extra
+    // parse per block — rejected on time.)
     const seed = lazyTokenize(chunk, rowLen);
     const sf = seed.freqs();
     const sl = huffmanLengths(sf.lf, 288, 15), sd = huffmanLengths(sf.df, 30, 15);
@@ -867,8 +891,8 @@ function pairsOf(row, seen, stamp) {
   return n;
 }
 
-// Filter a form's samples under one choice. choice: number 0..4, 'minsum', 'pairs', or 'dp'.
-// 'dp' is computed by filterDP below (needs a frequency model first); here it falls back to minsum.
+// Filter a form's samples under one choice. choice: number 0..4, 'minsum', or 'pairs'.
+// ('dp' — the old entropy-cost filter — is dropped; treated as minsum if ever passed.)
 function filtered(samples, width, height, bpp, choice) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -898,68 +922,42 @@ function filtered(samples, width, height, bpp, choice) {
   return raw;
 }
 
-// Filter DP with an entropy cost model: per-row filter minimising sum of -log2 frequency
-// over the filtered bytes. Frequencies come from a first minsum pass; a second pass
-// re-estimates frequencies from the DP result and re-chooses (fixed 2 iterations).
-// Returns { dp, minsum, pairs } filtered buffers computed together in the second pass.
+// Filter heuristics: minsum + pairs, computed together in a single pass over the 5
+// filters. The entropy-cost DP filter never won on the practice set (ablation
+// no-dp: byte-identical outputs, same 724,719 score), so the DP branch — a seed
+// pass plus two full iterations with a per-byte Float64 cost-table lookup — is
+// dropped to save screen time.
 function filterHeuristics(samples, width, height, bpp) {
   const stride = width * bpp;
-  // frequency model seed: one cheap fixed-Paeth pass (a full minsum pass here would be
-  // wasted work — the DP iterations below compute minsum/pairs alongside DP anyway).
-  const seed = filtered(samples, width, height, bpp, 4);
-  let costTab = costTableFrom(seed);
-  let dp = null;
-  for (let iter = 0; iter < 2; iter++) {
-    const out = new Uint8Array(height * (stride + 1));
-    const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
-    const seen = new Uint32Array(65536);
-    let stamp = 0;
-    const pairs = new Uint8Array(height * (stride + 1));
-    const ms2 = new Uint8Array(height * (stride + 1));
-    for (let y = 0; y < height; y++) {
-      const cur = samples.subarray(y * stride, (y + 1) * stride);
-      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
-      const at = y * (stride + 1);
-      let dpType = 0, dpBest = Infinity, msType = 0, msBest = Infinity, prType = 0, prBest = Infinity;
-      for (let t = 0; t < 5; t++) {
-        filterRow(t, cur, prev, bpp, trial[t]);
-        let c = 0;
-        for (let i = 0; i < stride; i++) c += costTab[trial[t][i]];
-        c += costTab[t]; // filter-byte cost
-        if (c < dpBest) { dpBest = c; dpType = t; }
-        const s = signedSum(trial[t]);
-        if (s < msBest) { msBest = s; msType = t; }
-        const p = pairsOf(trial[t], seen, ++stamp);
-        if (p < prBest) { prBest = p; prType = t; }
-      }
-      out[at] = dpType; out.set(trial[dpType], at + 1);
-      ms2[at] = msType; ms2.set(trial[msType], at + 1);
-      pairs[at] = prType; pairs.set(trial[prType], at + 1);
+  const ms2 = new Uint8Array(height * (stride + 1));
+  const pairs = new Uint8Array(height * (stride + 1));
+  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  const seen = new Uint32Array(65536);
+  let stamp = 0;
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    let msType = 0, msBest = Infinity, prType = 0, prBest = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t]);
+      const sv = signedSum(trial[t]);
+      if (sv < msBest) { msBest = sv; msType = t; }
+      const p = pairsOf(trial[t], seen, ++stamp);
+      if (p < prBest) { prBest = p; prType = t; }
     }
-    dp = out;
-    // re-estimate frequencies from the DP result for the next iteration
-    costTab = costTableFrom(dp);
-    // keep the second-pass minsum/pairs (identical to first pass; return them once)
-    dp._ms = ms2; dp._pr = pairs;
+    ms2[at] = msType; ms2.set(trial[msType], at + 1);
+    pairs[at] = prType; pairs.set(trial[prType], at + 1);
   }
-  return { dp, minsum: dp._ms, pairs: dp._pr };
+  return { minsum: ms2, pairs };
 }
-function costTableFrom(data) {
-  const freq = new Float64Array(256);
-  for (let i = 0; i < data.length; i++) freq[data[i]]++;
-  const total = data.length + 256;
-  const tab = new Float64Array(256);
-  for (let b = 0; b < 256; b++) tab[b] = -Math.log2((freq[b] + 1) / total) * 256;
-  return tab;
-}
-
 // ---------------------------------------------------------------- Forms + screening
 function formsOf(rgba, width, height, info) {
   const { opaque, grey, colours } = info;
   const forms = [];
   if (colours !== null) {
     const idxImage = buildIdxImage(rgba, colours);
-    const orders = NO_ADJ ? ['count', 'luminance'] : ['count', 'luminance', 'adjacency'];
+    const orders = ['count', 'luminance', 'adjacency'];
     for (const order of orders) {
       forms.push({ ...paletteForm(colours, order, idxImage, width, height), order });
     }
@@ -990,30 +988,29 @@ function screenImage(rgba, width, height, info) {
   let best = null;
   for (const form of forms) {
     const chunks = chunkBytes(form);
+    // Stage 1: screen every candidate with zlib level 6 (~5x faster than level 9,
+    // ~1-8% larger). Stage 2: re-compress the best few at level 9 and pick the winner.
+    // Level-6 vs level-9 size deltas vary by filter (~1%), so confirm the top 2 plus
+    // anything within 1% of the best level-6 size.
+    const cands = [];
     const fixedChoices = form.colourType === 3 ? [0, 1, 4] : [0, 1, 2, 4];
     for (const choice of fixedChoices) {
       const data = filtered(form.samples, width, height, form.bpp, choice);
-      const z = deflateSync(data, { level: 9, memLevel: 9 });
-      const bytes = 57 + chunks + z.length;
-      if (best === null || bytes < best.bytes) best = { form, data, zlib9: z, bytes, choice };
+      const z6 = deflateSync(data, { level: 6, memLevel: 9 });
+      cands.push({ data, choice, l6: z6.length });
     }
-    // heuristics (minsum + pairs + DP) computed together in two passes
-    if (NO_DP) {
-      const ms = filtered(form.samples, width, height, form.bpp, 'minsum');
-      const z = deflateSync(ms, { level: 9, memLevel: 9 });
+    const { minsum, pairs } = filterHeuristics(form.samples, width, height, form.bpp);
+    for (const [data, choice] of [[minsum, 'minsum'], [pairs, 'pairs']]) {
+      const z6 = deflateSync(data, { level: 6, memLevel: 9 });
+      cands.push({ data, choice, l6: z6.length });
+    }
+    cands.sort((a, b) => a.l6 - b.l6);
+    const cut = Math.max(cands[1].l6, Math.floor(cands[0].l6 * 1.01));
+    for (const c of cands) {
+      if (c.l6 > cut) continue;
+      const z = deflateSync(c.data, { level: 9, memLevel: 9 });
       const bytes = 57 + chunks + z.length;
-      if (bytes < best.bytes) best = { form, data: ms, zlib9: z, bytes, choice: 'minsum' };
-      const pr = filtered(form.samples, width, height, form.bpp, 'pairs');
-      const z2 = deflateSync(pr, { level: 9, memLevel: 9 });
-      const bytes2 = 57 + chunks + z2.length;
-      if (bytes2 < best.bytes) best = { form, data: pr, zlib9: z2, bytes: bytes2, choice: 'pairs' };
-    } else {
-      const { dp, minsum, pairs } = filterHeuristics(form.samples, width, height, form.bpp);
-      for (const [data, choice] of [[dp, 'dp'], [minsum, 'minsum'], [pairs, 'pairs']]) {
-        const z = deflateSync(data, { level: 9, memLevel: 9 });
-        const bytes = 57 + chunks + z.length;
-        if (bytes < best.bytes) best = { form, data, zlib9: z, bytes, choice };
-      }
+      if (best === null || bytes < best.bytes) best = { form, data: c.data, zlib9: z, bytes, choice: c.choice };
     }
   }
   return best;
@@ -1063,7 +1060,7 @@ function processImage(id, bytes) {
   const best = screenImage(rgba, width, height, info);
   let idat = best.zlib9;
   let used = 'zlib-9';
-  if (!NO_OPT) {
+  {
     const custom = customDeflate(best.data, width * best.form.bpp + 1, best.zlib9.length);
     if (custom !== null) {
       // sanity: the custom stream must inflate back to exactly the filtered data
